@@ -70,7 +70,11 @@ fn drain(mut reader: impl Read, detach: Arc<AtomicBool>) -> (Vec<u8>, bool) {
                     bytes.extend_from_slice(&buffer[..count]);
                 }
             }
-            Err(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                truncated = true;
+                break;
+            }
         }
     }
     (bytes, truncated)
@@ -170,6 +174,7 @@ mod tests {
     use super::*;
 
     use std::ffi::{OsStr, OsString};
+    use std::io::ErrorKind;
 
     #[test]
     fn sanitized_command_drops_inherited_build_variables() {
@@ -280,5 +285,57 @@ mod tests {
         }
         cleanup();
         panic!("grandchild sleep survived process-group kill (pid={pid})");
+    }
+
+    struct FakeReader {
+        interrupts_remaining: usize,
+        data: Vec<u8>,
+        pos: usize,
+        fail_at_end: bool,
+    }
+
+    impl Read for FakeReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.interrupts_remaining > 0 {
+                self.interrupts_remaining -= 1;
+                return Err(std::io::Error::from(ErrorKind::Interrupted));
+            }
+            let remaining = &self.data[self.pos..];
+            if remaining.is_empty() && self.fail_at_end {
+                return Err(std::io::Error::new(ErrorKind::BrokenPipe, "fake"));
+            }
+            let count = remaining.len().min(buf.len());
+            buf[..count].copy_from_slice(&remaining[..count]);
+            self.pos += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn interrupted_reads_are_retried() {
+        let reader = FakeReader {
+            interrupts_remaining: 3,
+            data: b"abc".to_vec(),
+            pos: 0,
+            fail_at_end: false,
+        };
+        assert_eq!(
+            drain(reader, Arc::new(AtomicBool::new(false))),
+            (b"abc".to_vec(), false)
+        );
+    }
+
+    #[test]
+    fn read_error_after_data_is_truncated() {
+        let reader = FakeReader {
+            interrupts_remaining: 0,
+            data: b"abc".to_vec(),
+            pos: 0,
+            fail_at_end: true,
+        };
+        assert_eq!(
+            drain(reader, Arc::new(AtomicBool::new(false))),
+            (b"abc".to_vec(), true)
+        );
     }
 }
